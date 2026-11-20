@@ -93,7 +93,7 @@ pitch_candidates (const float *D1, size_t min_lag, size_t max_lag, double& unvoi
     }
   unvoiced_probability = 0;
   const size_t n_thresholds = 100;
-  const double no_trough_probability = 0.01;
+  const double no_trough_probability = 0.001;
   const double weight_decay = std::exp (-2.0);
   double previous_cdf = 0;
   for (size_t bin = 1; bin <= n_thresholds; bin++)
@@ -284,14 +284,29 @@ PYin::compute_difference (const vector<float>& samples, int64_t center) const
   Difference result;
   result.D.resize (max_lag_ + 2);
   result.D1.resize (max_lag_ + 2);
+#if 0
   auto& D = result.D;
   auto& D1 = result.D1;
   for (size_t lag = 1; lag < D.size(); lag++)
-    for (size_t j = 0; j < params_.window_size; j++)
-      {
-        float d = block[j] - block[j + lag];
-        D[lag] += d * d;
-      }
+    {
+      auto norm_lag = [&] (int lag) {
+        double d = 0;
+        for (size_t j = 0; j < params_.window_size; j++)
+          {
+            d += block[lag + j] * block[lag + j];
+          }
+        if (d < 0.0001)
+          return 1.0;
+        return sqrt (d);
+      };
+      float n0 = norm_lag (0);
+      float nl = norm_lag (lag);
+      for (size_t j = 0; j < params_.window_size; j++)
+        {
+          float d = block[j] / n0 - block[j + lag] / nl;
+          D[lag] += d * d;
+        }
+    }
   D1[0] = 1;
   double sum = 0;
   for (size_t lag = 1; lag < D.size(); lag++)
@@ -299,6 +314,137 @@ PYin::compute_difference (const vector<float>& samples, int64_t center) const
       sum += D[lag];
       D1[lag] = sum > 0 ? D[lag] / (sum / lag) : 1;
     }
+#endif
+  auto compute_sub_block_D = [&](size_t start, vector<float>& D_out)
+    {
+      for (size_t lag = 1; lag < D_out.size(); lag++)
+        {
+          float diff = 0;
+          for (size_t j = 0; j < params_.window_size / 2; j++)
+            {
+              float d = block[j + start] - block[j + start + lag];
+              diff += d * d;
+            }
+          D_out[lag] = diff;
+        }
+    };
+  auto D_to_D1 = [&] (vector<float>& D)
+    {
+      vector<float> D1 (D.size());
+      D1[0] = 1;
+      double sum = 0;
+      for (size_t lag = 1; lag < D.size(); lag++)
+        {
+          sum += D[lag];
+          D1[lag] = sum > 0 ? D[lag] / (sum / lag) : 1;
+        }
+      return D1;
+    };
+
+  vector<float> D_left (max_lag_ + 2), D_right (max_lag_ + 2);
+  compute_sub_block_D (0, D_left);
+  compute_sub_block_D (params_.window_size / 2, D_right);
+  auto D1_left = D_to_D1 (D_left);
+  auto D1_right = D_to_D1 (D_right);
+
+#if 0
+  for (size_t i = 0; i < D1_left.size(); i++)
+    printf ("%zd %f %f #Dl\n", i, D_left[i], D1_left[i]);
+
+  for (size_t i = 0; i < D1_right.size(); i++)
+    printf ("%zd %f %f #Dr\n", i, D_right[i], D1_right[i]);
+#endif
+
+  const size_t start_separation = params_.window_size / 2;
+  const double half_separation_s = 0.5 * start_separation / sample_rate;
+
+  auto at_lag = [](const std::vector<float>& D, double lag) -> double {
+    auto get = [&] (int index) {
+      if (index < 0)
+        return D[0];
+      if (index >= int (D.size()))
+        return D[D.size() - 1];
+      return D[index];
+    };
+    const auto i = int (lag);
+    const double t = lag - i;
+
+    const double y0 = get (i);
+    const double y1 = get (i + 1);
+    const double m0 = 0.5 * (y1 - get (i - 1));
+    const double m1 = 0.5 * (get (i + 2) - y0);
+    const double dy = y1 - y0;
+
+    const double c2 = 3.0 * dy - 2.0 * m0 - m1;
+    const double c3 = m0 + m1 - 2.0 * dy;
+
+    return y0 + t * (m0 + t * (c2 + t * c3));
+  };
+
+  double best = 1;
+  double best_factor = 1;
+
+  auto update_best = [&] (int slope_semitones)
+    {
+      bool best_changed = false;
+
+      const double factor = std::exp2 (slope_semitones / 12.0 * half_separation_s);
+
+      size_t best_lag = 0;
+
+      for (size_t lag = 0; lag < D1_left.size(); lag++)
+        {
+          const double early_lag = lag * factor;
+          const double late_lag  = lag / factor;
+          const double v = 0.5 * (at_lag (D1_left, early_lag) + at_lag (D1_right, late_lag));
+          if (v < best)
+            {
+              best = v;
+              best_lag = lag;
+              best_factor = factor;
+              best_changed = true;
+            }
+        }
+      for (double d = -1; d < 1; d += 0.01)
+        {
+          const double early_lag = (best_lag + d) * factor;
+          const double late_lag  = (best_lag + d) / factor;
+          const double v = 0.5 * (at_lag (D1_left, early_lag) + at_lag (D1_right, late_lag));
+          if (v < best)
+            {
+              best = v;
+              best_factor = factor;
+              best_changed = true;
+            }
+        }
+      return best_changed;
+    };
+
+  /* search local minimum in semitones stepping */
+  update_best (0);
+  if (update_best (1))
+    {
+      int slope_semitones = 1;
+      while (update_best (++slope_semitones));
+    }
+  else if (update_best (-1))
+    {
+      int slope_semitones = -1;
+      while (update_best (--slope_semitones));
+    }
+
+  vector<float> D_combined (D1_left.size());
+  for (size_t lag = 0; lag < D_combined.size(); lag++)
+    {
+      const double early_lag = lag * best_factor;
+      const double late_lag  = lag / best_factor;
+      const double v = 0.5 * (at_lag (D_left, early_lag) + at_lag (D_right, late_lag));
+      D_combined[lag] = v;
+    }
+  auto D1_combined = D_to_D1 (D_combined);
+
+  result.D = D_combined;
+  result.D1 = D1_combined;
   return result;
 }
 
