@@ -347,14 +347,6 @@ PYin::compute_difference (const vector<float>& samples, int64_t center) const
   auto D1_left = D_to_D1 (D_left);
   auto D1_right = D_to_D1 (D_right);
 
-#if 0
-  for (size_t i = 0; i < D1_left.size(); i++)
-    printf ("%zd %f %f #Dl\n", i, D_left[i], D1_left[i]);
-
-  for (size_t i = 0; i < D1_right.size(); i++)
-    printf ("%zd %f %f #Dr\n", i, D_right[i], D1_right[i]);
-#endif
-
   const size_t start_separation = params_.window_size / 2;
   const double half_separation_s = 0.5 * start_separation / sample_rate;
 
@@ -381,7 +373,7 @@ PYin::compute_difference (const vector<float>& samples, int64_t center) const
     return y0 + t * (m0 + t * (c2 + t * c3));
   };
 
-  double best = 1;
+  double best = 1, best_0 = 1;
   double best_factor = 1;
 
   auto update_best = [&] (int slope_semitones)
@@ -390,31 +382,43 @@ PYin::compute_difference (const vector<float>& samples, int64_t center) const
 
       const double factor = std::exp2 (slope_semitones / 12.0 * half_separation_s);
 
-      size_t best_lag = 0;
-
-      for (size_t lag = 0; lag < D1_left.size(); lag++)
+      vector<float> candidate_D (D_left.size());
+      for (size_t lag = 0; lag < D_left.size(); lag++)
         {
           const double early_lag = lag * factor;
           const double late_lag  = lag / factor;
-          const double v = 0.5 * (at_lag (D1_left, early_lag) + at_lag (D1_right, late_lag));
-          if (v < best)
-            {
-              best = v;
-              best_lag = lag;
-              best_factor = factor;
-              best_changed = true;
-            }
+
+          candidate_D[lag] = 0.5 * (at_lag (D_left, early_lag) + at_lag (D_right, late_lag));
         }
-      for (double d = -1; d < 1; d += 0.01)
+
+      vector<float> candidate_D1 = D_to_D1 (candidate_D);
+      for (size_t lag = 0; lag < candidate_D1.size(); lag++)
         {
-          const double early_lag = (best_lag + d) * factor;
-          const double late_lag  = (best_lag + d) / factor;
-          const double v = 0.5 * (at_lag (D1_left, early_lag) + at_lag (D1_right, late_lag));
-          if (v < best)
+          auto is_local_minimum = [] (const vector<float>& D, size_t l)
             {
-              best = v;
-              best_factor = factor;
-              best_changed = true;
+              if (l < 1)
+                return false;
+              if (l + 1 >= D.size())
+                return false;
+
+              return (D[l - 1] > D[l] && D[l + 1] >= D[l]);
+            };
+
+          if (is_local_minimum (candidate_D1, lag))
+            {
+              QInterpolator interp (-candidate_D1[lag - 1], -candidate_D1[lag], -candidate_D1[lag + 1]);
+              double dlag = lag + interp.x_max();
+              double v = at_lag (candidate_D1, dlag);
+
+              if (v < best)
+                {
+                  best = v;
+                  best_factor = factor;
+                  best_changed = true;
+
+                  if (slope_semitones == 0)
+                    best_0 = v;
+                }
             }
         }
       return best_changed;
@@ -432,6 +436,10 @@ PYin::compute_difference (const vector<float>& samples, int64_t center) const
       int slope_semitones = -1;
       while (update_best (--slope_semitones));
     }
+
+  /* split block into two halves with different frequencies only if this lowers the D1 minimum by at least 25% */
+  if (best > best_0 * 0.75)
+    best_factor = 1;
 
   vector<float> D_combined (D1_left.size());
   for (size_t lag = 0; lag < D_combined.size(); lag++)
