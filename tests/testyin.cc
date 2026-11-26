@@ -20,6 +20,8 @@
 
 using std::vector;
 
+using namespace SpectMorph;
+
 namespace
 {
 
@@ -217,6 +219,7 @@ public:
   // Single-center diagnostic, with the same filtering/padding as analyze().
   // Does not run Viterbi or replace observations from a previous analysis.
   Difference difference (const vector<float>& samples, int64_t center) const;
+  double harmonic_contrast (const vector<float>& samples, int64_t center, double max_f) const;
 
 private:
   Params params_;
@@ -263,6 +266,53 @@ PYin::difference (const vector<float>& samples, int64_t center) const
   return compute_difference (samples, center);
 }
 
+double
+PYin::harmonic_contrast (const vector<float>& samples, int64_t center, double max_f) const
+{
+  assert (params_.expected_f0 > 0);
+  //vector<float> block (support_size_, 0);
+  vector<float> block (2048, 0);
+  // The center is the middle sample (left of the midpoint for even support).
+  const int64_t left = (support_size_ - 1) / 2;
+  for (size_t j = 0; j < block.size(); j++)
+    {
+      const int64_t offset = int64_t (j) - left;
+      const int64_t index = center + offset;
+      if (index >= 0 && uint64_t (index) < samples.size())
+        block[j] = samples[index];
+    }
+  auto freq_mag_db = [&] (double freq)
+    {
+      double xs = 0, xc = 0;
+      for (size_t i = 0; i < block.size(); i++)
+        {
+          double w = block[i] * window_cos ((i / (block.size() - 1.0) - 0.5) * 2);
+          double s = sin (i / sample_rate * 2 * M_PI * freq) * w;
+          double c = cos (i / sample_rate * 2 * M_PI * freq) * w;
+          xs += s;
+          xc += c;
+        }
+      return 10 * log10 (xs * xs + xc * xc); // not normalized, but in dB
+    };
+
+  auto harmonic_contrast_k = [&] (int k) { return freq_mag_db (max_f * k) - (freq_mag_db (max_f * (k - 0.5)) + freq_mag_db (max_f * (k + 0.5))) / 2; };
+  return (harmonic_contrast_k (2) + harmonic_contrast_k (3)) / 2.0;
+
+#if 0
+  vector<double> hc;
+  for (int k = 2; k <= 5; k++)
+    hc.push_back (harmonic_contrast_k (k));
+
+  const auto sigmoid = [](double db) {
+    return 1.0 / (1.0 + std::exp(8.0 - db));
+  };
+  return (sigmoid (hc[0]) + sigmoid (hc[1])) / 2.0;
+
+  std::sort (hc.begin(), hc.end(), std::greater<double>{});
+  return (hc[0] + hc[1]) / 2.0;
+#endif
+}
+
 PYin::Difference
 PYin::compute_difference (const vector<float>& samples, int64_t center) const
 {
@@ -280,7 +330,6 @@ PYin::compute_difference (const vector<float>& samples, int64_t center) const
       if (index >= 0 && uint64_t (index) < samples.size())
         block[j] = samples[index];
     }
-
   Difference result;
   result.D.resize (max_lag_ + 2);
   result.D1.resize (max_lag_ + 2);
@@ -773,11 +822,50 @@ main (int argc, char **argv)
     return 1;
   if (encoder_output && !write_encoder_pitch (samples, encoder_f0, encoder_output))
     return 1;
+  vector<double> hc (frames.size());
+  for (size_t i = 0; i < frames.size(); i++)
+    {
+      double max_p = 0;
+      double max_f = params.expected_f0;
+      const auto& observation = pyin.observations()[i];
+      for (const auto& candidate : observation.candidates)
+        {
+          if (candidate.freq < params.expected_f0 / 2 || candidate.freq > params.expected_f0 * 2)
+            {
+              /* TODO: currently we prune matches since /r/ can have a plausible yin candidate
+               * that would yield low harmonic contrast, this could be done better
+               */
+              continue;
+            }
+          if (candidate.probability > max_p)
+            {
+              max_p = candidate.probability;
+              max_f = candidate.freq;
+            }
+        }
+      hc[i] = pyin.harmonic_contrast (samples, centers[i], max_f);
+    }
+  vector<double> hcf (frames.size());
+  for (size_t i = 0; i < frames.size(); i++)
+    {
+      double x = 0;
+      int n = 0;
+      for (int64_t j = -5; j <= 5; j++)
+        {
+          int64_t k = int64_t (i) + j;
+          if (k >= 0 && k < int64_t (frames.size()))
+            {
+              x += hc[k];
+              n++;
+            }
+        }
+      hcf[i] = x / n;
+    }
   for (size_t i = 0; i < frames.size(); i++)
     {
       if (track)
-        printf ("%lld %.9g %d %.9g\n", static_cast<long long> (centers[i]),
-                frames[i].freq, frames[i].voiced, frames[i].voiced_probability);
+        printf ("%lld %.9g %d %.9g %.9g\n", static_cast<long long> (centers[i]),
+                frames[i].freq, frames[i].voiced, frames[i].voiced_probability, hcf[i]);
       else
         {
           const auto& observation = pyin.observations()[i];
