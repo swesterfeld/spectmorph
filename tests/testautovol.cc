@@ -117,10 +117,30 @@ run_test (int n_sines, int n_noise, int mix_freq)
   sm_printf ("energy = %f | block_energy = %f | factor = %f\n", e, block_e, e / block_e);
 }
 
+static void
+test_energy_range()
+{
+  Audio audio;
+  g_assert (AudioTool::compute_energy (audio) == 0);
+  audio.contents.resize (1);
+  audio.contents[0].noise.resize (32);
+  push_partial_f (audio.contents[0], 1, 0.42, 0);
+  for (auto type : { Audio::LOOP_FRAME_FORWARD, Audio::LOOP_FRAME_PING_PONG })
+    {
+      audio.loop_type = type;
+      audio.loop_start = audio.loop_end = 1; // beyond the last frame
+      g_assert (AudioTool::compute_energy (audio) == 0);
+      audio.loop_start = audio.loop_end = 0; // one inclusive frame
+      g_assert (AudioTool::compute_energy (audio) > 0);
+    }
+}
+
 int
 main (int argc, char **argv)
 {
   Main main (&argc, &argv);
+
+  test_energy_range();
 
   for (int n_sines = 0; n_sines <= 3; n_sines++)
     {

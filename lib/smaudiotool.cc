@@ -48,6 +48,10 @@ AudioTool::compute_energy (const Audio& audio)
       end   = std::clamp<int> (audio.loop_end + 1, start, end);
     }
 
+  // An empty frame range has no energy to normalize.
+  if (start == end)
+    return 0;
+
   AudioTool::Block2Energy block2energy (48000);
 
   for (size_t b = start; b < end; b++)
